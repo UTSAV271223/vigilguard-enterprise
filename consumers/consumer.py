@@ -45,10 +45,10 @@ async def consume_telemetry():
                 # Enforce strict Pydantic validation (Day 3)
                 validated_tx = TransactionSchema(**payload)
                 
-                # Update Redis sliding-window velocity store (Day 6)
-                velocity_count = increment_user_velocity(validated_tx.user_id)
+                # Update Redis sliding-window velocity store (Day 6 & 8) [Awaited properly]
+                velocity_count = await increment_user_velocity(validated_tx.user_id)
                 
-                # Persist valid transaction into PostgreSQL (Day 2 & 7)[cite: 3]
+                # Persist valid transaction into PostgreSQL (Day 2 & 7)
                 with db_engine.begin() as conn:
                     conn.execute(
                         text("INSERT INTO users (user_id) VALUES (:uid) ON CONFLICT (user_id) DO NOTHING"),
@@ -74,12 +74,12 @@ async def consume_telemetry():
                         }
                     )
                 
-                print(f"✅ Processed & Stored -> ID: {tx_id} | User: {validated_tx.user_id} | Velocity: {velocity_count}")
+                print(f"✅ Processed & Stored -> ID: {tx_id} | User: {validated_tx.user_id} | Velocity (5-min): {velocity_count}")
                 
             except Exception as validation_error:
                 print(f"🚨 QUARANTINED -> ID: {tx_id} | Reason: {validation_error}")
                 
-                # Forward malformed payload to Redpanda 'transactions.quarantine' topic (Day 5)[cite: 3]
+                # Forward malformed payload to Redpanda 'transactions.quarantine' topic (Day 5)
                 quarantine_payload = {
                     "transaction_id": tx_id,
                     "raw_payload": payload,
