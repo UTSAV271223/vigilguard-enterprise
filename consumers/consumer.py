@@ -45,8 +45,8 @@ async def consume_telemetry():
                 # Enforce strict Pydantic validation (Day 3)
                 validated_tx = TransactionSchema(**payload)
                 
-                # Update Redis sliding-window velocity store (Day 6 & 8) [Awaited properly]
-                velocity_count = await increment_user_velocity(validated_tx.user_id)
+                # Update Redis sliding-window velocity store (Day 6 & 8) [Called synchronously without await]
+                velocity_count = increment_user_velocity(validated_tx.user_id)
                 
                 # Persist valid transaction into PostgreSQL (Day 2 & 7)
                 with db_engine.begin() as conn:

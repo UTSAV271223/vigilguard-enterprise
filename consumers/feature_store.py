@@ -1,64 +1,53 @@
+import redis
 import os
 import time
-import redis
-from dotenv import load_dotenv
 
-load_dotenv()
-
-# Load Redis configuration from environment variables
+# Redis Connection Pool Setup
 REDIS_HOST = os.getenv("REDIS_HOST", "localhost")
 REDIS_PORT = int(os.getenv("REDIS_PORT", 6379))
-REDIS_DB = int(os.getenv("REDIS_DB", 0))
 
-# Initialize connection pool for high-throughput concurrency
-redis_pool = redis.ConnectionPool(
-    host=REDIS_HOST,
-    port=REDIS_PORT,
-    db=REDIS_DB,
-    decode_responses=True
-)
+pool = redis.ConnectionPool(host=REDIS_HOST, port=REDIS_PORT, decode_responses=True)
+redis_client = redis.Redis(connection_pool=pool)
 
-def get_redis_client() -> redis.Redis:
-    """Returns a Redis client instance from the shared connection pool."""
-    return redis.Redis(connection_pool=redis_pool)
-
-def increment_user_velocity(user_id: str, transaction_id: str, window_seconds: int = 300) -> int:
+def increment_user_velocity(user_id: str, timestamp: float = None, window_seconds: int = 300) -> int:
     """
-    Tracks sliding-window transaction velocity for a given user using a Redis ZSET.
-    
-    Parameters:
-        - user_id: Unique identifier for the user or card.
-        - transaction_id: Unique identifier for the current transaction event.
-        - window_seconds: Rolling window duration in seconds (default: 300s / 5 minutes).
+    Day 8 & 11 Feature Store:
+    Tracks sliding-window velocity using Redis Sorted Sets (ZSET).
+    Removes expired timestamps, logs the new transaction, sets TTL, and returns total count.
+    """
+    if timestamp is None:
+        timestamp = time.time()
         
-    Returns:
-        - int: Total transaction count within the active rolling window.
+    key = f"velocity:user:{user_id}"
+    now = float(timestamp)
+    window_start = now - window_seconds
+    
+    # Atomic Redis Pipeline
+    pipe = redis_client.pipeline()
+    # 1. Prune timestamps older than the sliding window boundary
+    pipe.zremrangebyscore(key, 0, window_start)
+    # 2. Add current transaction timestamp to the sorted set
+    pipe.zadd(key, {str(now): now})
+    # 3. Set automated key expiration TTL to prevent memory leaks
+    pipe.expire(key, window_seconds)
+    # 4. Count total active events in the sliding window
+    pipe.zcard(key)
+    
+    results = pipe.execute()
+    # results[3] corresponds to the zcard count output
+    return int(results[3])
+
+def get_user_velocity(user_id: str, window_seconds: int = 300) -> int:
     """
-    client = get_redis_client()
+    Retrieves current user velocity without modifying the store.
+    """
+    key = f"velocity:user:{user_id}"
     now = time.time()
     window_start = now - window_seconds
     
-    redis_key = f"velocity:user:{user_id}"
+    pipe = redis_client.pipeline()
+    pipe.zremrangebyscore(key, 0, window_start)
+    pipe.zcard(key)
+    results = pipe.execute()
     
-    # Use a Redis pipeline for atomicity and race-condition safety
-    pipeline = client.pipeline()
-    
-    # 1. Remove entries older than the sliding window start time
-    pipeline.zremrangebyscore(redis_key, 0, window_start)
-    
-    # 2. Add the current transaction timestamp as the score and ID as the member
-    pipeline.zadd(redis_key, {transaction_id: now})
-    
-    # 3. Get the total count of valid transactions remaining in the window
-    pipeline.zcard(redis_key)
-    
-    # 4. Set an automatic TTL on the key to prevent memory leaks (window + 60s buffer)
-    pipeline.expire(redis_key, window_seconds + 60)
-    
-    # Execute all commands atomically in a single round-trip
-    results = pipeline.execute()
-    
-    # The ZCARD result is the third command executed in the pipeline
-    current_velocity = results[2]
-    
-    return int(current_velocity)
+    return int(results[1])

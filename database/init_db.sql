@@ -22,7 +22,7 @@ CREATE TABLE IF NOT EXISTS transactions (
     timestamp TIMESTAMP WITH TIME ZONE NOT NULL,
     ip_address VARCHAR(45) NOT NULL,
     device_fingerprint VARCHAR(128) NOT NULL,
-    country VARCHAR(2),
+    country VARCHAR(10),
     risk_score FLOAT DEFAULT 0.0,
     decision VARCHAR(32) DEFAULT 'PENDING',
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
