@@ -45,10 +45,10 @@ async def health_check():
 async def ingest_transaction(payload: TransactionSchema):
     """
     Ingests client transaction payloads, calculates real-time sliding window velocity via Redis,
-    and publishes telemetry to Redpanda.
+    and publishes telemetry asynchronously to Redpanda (Non-blocking).
     """
     try:
-        # Day 11 Feature Binding: Calculate rolling 5-minute velocity in Redis
+        # 1. Feature Store: Calculate rolling 5-minute velocity in Redis (In-Memory speed)
         current_timestamp = datetime.utcnow().timestamp()
         velocity_count = increment_user_velocity(
             user_id=payload.user_id,
@@ -56,15 +56,13 @@ async def ingest_transaction(payload: TransactionSchema):
             window_seconds=300
         )
 
-        # Convert Pydantic model to JSON string and back to dict (safely serializes datetimes)
+        # 2. Serialize payload safely
         transaction_data = json.loads(payload.model_dump_json() if hasattr(payload, 'model_dump_json') else payload.json())
-        
-        # Enrich transaction dictionary with feature store metrics
         transaction_data["calculated_velocity_5m"] = velocity_count
         transaction_data["ingest_timestamp"] = datetime.utcnow().isoformat()
 
-        # Publish raw event to Redpanda
-        await producer.send_and_wait(
+        # 3. Non-blocking asynchronous publish (Fire-and-Forget to eliminate SLA bottleneck)
+        await producer.send(
             "transactions.raw",
             json.dumps(transaction_data).encode("utf-8")
         )
