@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import sys
+from datetime import datetime
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
@@ -13,20 +14,25 @@ from feature_store import increment_user_velocity
 
 load_dotenv()
 
-DATABASE_URL = f"postgresql://{os.getenv('POSTGRES_USER')}:{os.getenv('POSTGRES_PASSWORD')}@{os.getenv('POSTGRES_HOST')}:{os.getenv('POSTGRES_PORT')}/{os.getenv('POSTGRES_DB')}"
+# Robust database URL with fallback
+DATABASE_URL = os.getenv(
+    "DATABASE_URL", 
+    "postgresql://vigilguard_user:local_secure_password@localhost:5432/vigilguard_db"
+)
 db_engine = create_engine(DATABASE_URL)
 
 async def consume_telemetry():
-    # 1. Consumer listens to raw incoming stream topic
+    # 1. Consumer listens to raw incoming stream topic with manual offset commit (Day 10 & 11)
     consumer = AIOKafkaConsumer(
         "transactions.raw",
         bootstrap_servers=os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:29092"),
         group_id="vigilguard-core-consumer-group",
         auto_offset_reset="earliest",
+        enable_auto_commit=False,
         value_deserializer=lambda x: json.loads(x.decode('utf-8'))
     )
     
-    # 2. Producer to route malformed payloads to the quarantine topic
+    # 2. Producer to route malformed payloads to the quarantine topic (Day 5 & 12)
     quarantine_producer = AIOKafkaProducer(
         bootstrap_servers=os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:29092"),
         value_serializer=lambda v: json.dumps(v, default=str).encode('utf-8')
@@ -45,7 +51,8 @@ async def consume_telemetry():
                 # Enforce strict Pydantic validation (Day 3)
                 validated_tx = TransactionSchema(**payload)
                 
-                # Update Redis sliding-window velocity store (Day 6 & 8) [Called synchronously without await]
+                # Update Redis sliding-window velocity store (Day 6 & 8)
+                current_ts = datetime.utcnow().timestamp()
                 velocity_count = increment_user_velocity(validated_tx.user_id)
                 
                 # Persist valid transaction into PostgreSQL (Day 2 & 7)
@@ -70,16 +77,18 @@ async def consume_telemetry():
                             "ts": validated_tx.timestamp,
                             "ip": validated_tx.ip_address,
                             "df": validated_tx.device_fingerprint,
-                            "country": validated_tx.geolocation.country
+                            "country": validated_tx.geolocation.country if validated_tx.geolocation else "UNKNOWN"
                         }
                     )
                 
+                # Explicit offset commit after successful persistence
+                await consumer.commit()
                 print(f"✅ Processed & Stored -> ID: {tx_id} | User: {validated_tx.user_id} | Velocity (5-min): {velocity_count}")
                 
             except Exception as validation_error:
-                print(f"🚨 QUARANTINED -> ID: {tx_id} | Reason: {validation_error}")
+                print(f"🚨 QUARANTINED (Day 12 Security Tier) -> ID: {tx_id} | Reason: {validation_error}")
                 
-                # Forward malformed payload to Redpanda 'transactions.quarantine' topic (Day 5)
+                # Forward malformed payload to Redpanda 'transactions.quarantine' topic (Day 5 & 12)
                 quarantine_payload = {
                     "transaction_id": tx_id,
                     "raw_payload": payload,
@@ -87,15 +96,21 @@ async def consume_telemetry():
                 }
                 await quarantine_producer.send_and_wait("transactions.quarantine", quarantine_payload)
                 
-                # Also log into PostgreSQL audit logs table
-                with db_engine.begin() as conn:
-                    conn.execute(
-                        text("INSERT INTO audit_logs (transaction_id, event_type, payload) VALUES (:tid, 'QUARANTINE_VALIDATION_ERROR', CAST(:payload_data AS JSONB))"),
-                        {"tid": tx_id, "payload_data": json.dumps(quarantine_payload, default=str)}
-                    )
+                # Log quarantine event into PostgreSQL audit logs table
+                try:
+                    with db_engine.begin() as conn:
+                        conn.execute(
+                            text("INSERT INTO audit_logs (transaction_id, event_type, payload) VALUES (:tid, 'QUARANTINE_VALIDATION_ERROR', CAST(:payload_data AS JSONB))"),
+                            {"tid": tx_id, "payload_data": json.dumps(quarantine_payload, default=str)}
+                        )
+                except Exception as db_err:
+                    print(f"⚠️ Failed to write audit log to DB: {db_err}")
+
+                # Explicit offset commit so bad data doesn't deadlock the consumer group
+                await consumer.commit()
                     
     except Exception as e:
-        print(f"❌ Consumer Error: {e}")
+        print(f"❌ Consumer Fatal Error: {e}")
     finally:
         await consumer.stop()
         await quarantine_producer.stop()

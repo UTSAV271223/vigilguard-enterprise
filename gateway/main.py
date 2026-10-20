@@ -57,7 +57,7 @@ async def ingest_transaction(payload: TransactionSchema):
         )
 
         # Convert Pydantic model to JSON string and back to dict (safely serializes datetimes)
-        transaction_data = json.loads(payload.json())
+        transaction_data = json.loads(payload.model_dump_json() if hasattr(payload, 'model_dump_json') else payload.json())
         
         # Enrich transaction dictionary with feature store metrics
         transaction_data["calculated_velocity_5m"] = velocity_count
