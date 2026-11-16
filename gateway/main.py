@@ -1,11 +1,18 @@
+import os
+# Prevent OpenMP/BLAS thread contention under multi-worker FastAPI concurrency
+os.environ["OMP_NUM_THREADS"] = "1"
+os.environ["MKL_NUM_THREADS"] = "1"
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
+os.environ["VECLIB_MAXIMUM_THREADS"] = "1"
+os.environ["NUMEXPR_NUM_THREADS"] = "1"
+
+import json
+import asyncio
+import time
+from datetime import datetime, timezone
 from fastapi import FastAPI, HTTPException, status, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
-import json
 from aiokafka import AIOKafkaProducer
-import asyncio
-import os
-from datetime import datetime
-import time
 
 # Import schemas and Redis feature store
 from schemas import TransactionSchema
@@ -37,28 +44,39 @@ producer = AIOKafkaProducer(bootstrap_servers=KAFKA_BROKER)
 scoring_engine = None
 explainability_service = None
 
+
 @app.on_event("startup")
 async def startup_event():
     global scoring_engine, explainability_service
     print("[*] Initializing ML Scoring and Explainability Engines in memory...")
     scoring_engine = FraudScoringEngine()
     explainability_service = FraudExplainabilityService()
-    
+
     await producer.start()
     print("🟢 FastAPI Gateway connected to Redpanda Event Bus [transactions.raw] with ML Inference active.")
+
 
 @app.on_event("shutdown")
 async def shutdown_event():
     await producer.stop()
     print("[+] Redpanda producer stopped.")
 
+
 @app.get("/health", status_code=status.HTTP_200_OK)
 async def health_check():
-    return {"status": "healthy", "service": "vigilguard-gateway", "tier": "ingress-ml-scoring"}
+    return {
+        "status": "healthy",
+        "service": "vigilguard-gateway",
+        "tier": "ingress-ml-scoring"
+    }
+
 
 async def process_background_telemetry(transaction_data: dict):
     try:
-        explanation = explainability_service.explain_transaction(transaction_data)
+        # Offload CPU-bound SHAP TreeExplainer to threadpool so the event loop never blocks
+        explanation = await asyncio.to_thread(
+            explainability_service.explain_transaction, transaction_data
+        )
         transaction_data["shap_explanation"] = explanation
 
         await producer.send(
@@ -68,13 +86,14 @@ async def process_background_telemetry(transaction_data: dict):
     except Exception as e:
         print(f"[!] Background telemetry processing error: {e}")
 
+
 @app.post("/v1/transactions", status_code=status.HTTP_201_CREATED)
 async def ingest_transaction(payload: TransactionSchema, background_tasks: BackgroundTasks):
-    start_time = datetime.utcnow()
-    
+    start_time = time.perf_counter()
+
     try:
-        current_timestamp = datetime.utcnow().timestamp()
-        
+        current_timestamp = datetime.now(timezone.utc).timestamp()
+
         # 1. Non-blocking asynchronous Redis velocity check
         velocity_count = await increment_user_velocity(
             user_id=payload.user_id,
@@ -82,19 +101,23 @@ async def ingest_transaction(payload: TransactionSchema, background_tasks: Backg
             window_seconds=300
         )
 
-        transaction_data = json.loads(payload.model_dump_json() if hasattr(payload, 'model_dump_json') else payload.json())
+        transaction_data = json.loads(
+            payload.model_dump_json() if hasattr(payload, "model_dump_json") else payload.json()
+        )
         transaction_data["user_velocity_5m"] = velocity_count
         transaction_data["calculated_velocity_5m"] = velocity_count
-        transaction_data["ingest_timestamp"] = datetime.utcnow().isoformat()
+        transaction_data["ingest_timestamp"] = datetime.now(timezone.utc).isoformat()
 
         # 2. Run CPU-bound ML evaluation in a threadpool to keep the event loop free
-        score_result = await asyncio.to_thread(scoring_engine.evaluate_transaction, transaction_data)
+        score_result = await asyncio.to_thread(
+            scoring_engine.evaluate_transaction, transaction_data
+        )
         transaction_data["risk_evaluation"] = score_result
 
         # 3. Offload heavy SHAP explanation & Redpanda event streaming to background task
         background_tasks.add_task(process_background_telemetry, transaction_data)
 
-        latency_ms = (datetime.utcnow() - start_time).total_seconds() * 1000
+        latency_ms = (time.perf_counter() - start_time) * 1000
 
         return {
             "status": "success",
