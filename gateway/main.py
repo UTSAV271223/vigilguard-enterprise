@@ -8,21 +8,23 @@ os.environ["NUMEXPR_NUM_THREADS"] = "1"
 import json
 import asyncio
 import time
-from datetime import datetime, timezone
-from fastapi import FastAPI, HTTPException, status, BackgroundTasks, Request
+from datetime import datetime, timezone, timedelta
+from fastapi import FastAPI, HTTPException, status, BackgroundTasks, Request, Depends
+from fastapi.security import OAuth2PasswordRequestForm
 from fastapi.middleware.cors import CORSMiddleware
 from aiokafka import AIOKafkaProducer
 
 from schemas import TransactionSchema
 from consumers.feature_store import increment_user_velocity
 from gateway.security import check_and_increment_adversarial_throttles
+from gateway.auth import create_access_token, get_current_user, verify_password, MOCK_USERS_DB, ACCESS_TOKEN_EXPIRE_MINUTES
 from ml.scoring import FraudScoringEngine
 from ml.explainability import FraudExplainabilityService
 
 app = FastAPI(
     title="VigilGuard Enterprise Gateway",
-    description="Real-Time Cognitive Fraud Defense & Event-Driven Telemetry API with Sub-35ms ML Inference",
-    version="2.4.0"
+    description="Real-Time Cognitive Fraud Defense & Event-Driven Telemetry API with JWT Security & Sub-35ms ML Inference",
+    version="2.5.0"
 )
 
 app.add_middleware(
@@ -46,7 +48,7 @@ async def startup_event():
     scoring_engine = FraudScoringEngine()
     explainability_service = FraudExplainabilityService()
     await producer.start()
-    print("🟢 FastAPI Gateway connected to Redpanda Event Bus [transactions.raw] with Adversarial Hardening active.")
+    print("🟢 FastAPI Gateway connected to Redpanda Event Bus [transactions.raw] with JWT Token Hardening active.")
 
 
 @app.on_event("shutdown")
@@ -56,7 +58,23 @@ async def shutdown_event():
 
 @app.get("/health", status_code=status.HTTP_200_OK)
 async def health_check():
-    return {"status": "healthy", "service": "vigilguard-gateway", "tier": "ingress-adversarial-hardened"}
+    return {"status": "healthy", "service": "vigilguard-gateway", "tier": "ingress-jwt-secured"}
+
+
+@app.post("/v1/auth/token", status_code=status.HTTP_200_OK)
+async def login_for_access_token(form_data: OAuth2PasswordRequestForm = Depends()):
+    user = MOCK_USERS_DB.get(form_data.username)
+    if not user or not verify_password(form_data.password, user["hashed_password"]):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Incorrect username or password",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    access_token_expires = timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+    access_token = create_access_token(
+        data={"sub": user["username"], "role": user["role"]}, expires_delta=access_token_expires
+    )
+    return {"access_token": access_token, "token_type": "bearer"}
 
 
 async def process_background_telemetry(transaction_data: dict):
@@ -76,7 +94,12 @@ async def quarantine_adversarial_probe(probe_record: dict):
 
 
 @app.post("/v1/transactions", status_code=status.HTTP_201_CREATED)
-async def ingest_transaction(payload: TransactionSchema, request: Request, background_tasks: BackgroundTasks):
+async def ingest_transaction(
+    payload: TransactionSchema,
+    request: Request,
+    background_tasks: BackgroundTasks,
+    current_user: dict = Depends(get_current_user)
+):
     start_time = time.perf_counter()
 
     client_ip = payload.ip_address or (request.client.host if request.client else "0.0.0.0")
@@ -113,6 +136,7 @@ async def ingest_transaction(payload: TransactionSchema, request: Request, backg
         transaction_data["calculated_velocity_5m"] = velocity_count
         transaction_data["ip_velocity_1m"] = throttle_status["ip_velocity_1m"]
         transaction_data["device_velocity_1m"] = throttle_status["device_velocity_1m"]
+        transaction_data["ingested_by"] = current_user["username"]
         transaction_data["ingest_timestamp"] = datetime.now(timezone.utc).isoformat()
 
         score_result = await asyncio.to_thread(scoring_engine.evaluate_transaction, transaction_data)
@@ -123,9 +147,10 @@ async def ingest_transaction(payload: TransactionSchema, request: Request, backg
 
         return {
             "status": "success",
-            "message": "Transaction evaluated successfully under sub-35ms SLA.",
+            "message": "Transaction evaluated securely under JWT bearer authentication.",
             "transaction_id": payload.transaction_id,
             "user_id": payload.user_id,
+            "authenticated_client": current_user["username"],
             "current_velocity_5m": velocity_count,
             "ip_velocity_1m": throttle_status["ip_velocity_1m"],
             "device_velocity_1m": throttle_status["device_velocity_1m"],
