@@ -2,7 +2,7 @@ import asyncio
 import json
 import os
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
@@ -10,22 +10,31 @@ from aiokafka import AIOKafkaConsumer, AIOKafkaProducer
 from sqlalchemy import create_engine, text
 from dotenv import load_dotenv
 from schemas import TransactionSchema
-from feature_store import increment_user_velocity
+from consumers.feature_store import increment_user_velocity
 
 load_dotenv()
 
-# Robust database URL with fallback
+# Robust database URL supporting both local and Docker environments
+DB_USER = os.getenv("POSTGRES_USER", "vigilguard_user")
+DB_PASS = os.getenv("POSTGRES_PASSWORD", "local_secure_password")
+DB_HOST = os.getenv("POSTGRES_HOST", "localhost")
+DB_PORT = os.getenv("POSTGRES_PORT", "5432")
+DB_NAME = os.getenv("POSTGRES_DB", "vigilguard_db")
+
 DATABASE_URL = os.getenv(
     "DATABASE_URL", 
-    "postgresql://vigilguard_user:local_secure_password@localhost:5432/vigilguard_db"
+    f"postgresql://{DB_USER}:{DB_PASS}@{DB_HOST}:{DB_PORT}/{DB_NAME}"
 )
 db_engine = create_engine(DATABASE_URL)
+
+# Kafka broker configuration supporting Docker service name resolution
+KAFKA_BOOTSTRAP = os.getenv("KAFKA_BROKER", os.getenv("KAFKA_BOOTSTRAP_SERVERS", "redpanda:9092"))
 
 async def consume_telemetry():
     # 1. Consumer listens to raw incoming stream topic with manual offset commit (Day 10 & 11)
     consumer = AIOKafkaConsumer(
         "transactions.raw",
-        bootstrap_servers=os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:29092"),
+        bootstrap_servers=KAFKA_BOOTSTRAP,
         group_id="vigilguard-core-consumer-group",
         auto_offset_reset="earliest",
         enable_auto_commit=False,
@@ -34,13 +43,13 @@ async def consume_telemetry():
     
     # 2. Producer to route malformed payloads to the quarantine topic (Day 5 & 12)
     quarantine_producer = AIOKafkaProducer(
-        bootstrap_servers=os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:29092"),
+        bootstrap_servers=KAFKA_BOOTSTRAP,
         value_serializer=lambda v: json.dumps(v, default=str).encode('utf-8')
     )
     
     await consumer.start()
     await quarantine_producer.start()
-    print("🟢 VigilGuard Consumer Active — Listening to [transactions.raw] & Armed for [transactions.quarantine]...")
+    print(f"🟢 VigilGuard Consumer Active — Connected to Broker [{KAFKA_BOOTSTRAP}] & Listening to [transactions.raw]...")
     
     try:
         async for msg in consumer:
@@ -51,9 +60,9 @@ async def consume_telemetry():
                 # Enforce strict Pydantic validation (Day 3)
                 validated_tx = TransactionSchema(**payload)
                 
-                # Update Redis sliding-window velocity store (Day 6 & 8)
-                current_ts = datetime.utcnow().timestamp()
-                velocity_count = increment_user_velocity(validated_tx.user_id)
+                # Update Redis sliding-window velocity store (Day 6 & 8 - Async)
+                current_ts = datetime.now(timezone.utc).timestamp()
+                velocity_count = await increment_user_velocity(validated_tx.user_id, timestamp=current_ts, window_seconds=300)
                 
                 # Persist valid transaction into PostgreSQL (Day 2 & 7)
                 with db_engine.begin() as conn:
@@ -116,4 +125,4 @@ async def consume_telemetry():
         await quarantine_producer.stop()
 
 if __name__ == "__main__":
-    asyncio.run(consume_telemetry())
+    asyncio.run(consume_telemetry()), 
