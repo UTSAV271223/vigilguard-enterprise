@@ -1,30 +1,39 @@
 import os
+
 os.environ["OMP_NUM_THREADS"] = "1"
 os.environ["MKL_NUM_THREADS"] = "1"
 os.environ["OPENBLAS_NUM_THREADS"] = "1"
 os.environ["VECLIB_MAXIMUM_THREADS"] = "1"
 os.environ["NUMEXPR_NUM_THREADS"] = "1"
 
-import json
 import asyncio
+import json
 import time
-from datetime import datetime, timezone, timedelta
-from fastapi import FastAPI, HTTPException, status, BackgroundTasks, Request, Depends
-from fastapi.security import OAuth2PasswordRequestForm
-from fastapi.middleware.cors import CORSMiddleware
-from aiokafka import AIOKafkaProducer
+import traceback
+from datetime import datetime, timedelta, timezone
 
-from schemas import TransactionSchema
+from aiokafka import AIOKafkaProducer
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request, status
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.security import OAuth2PasswordRequestForm
+
 from consumers.feature_store import increment_user_velocity
+from gateway.auth import (
+    ACCESS_TOKEN_EXPIRE_MINUTES,
+    MOCK_USERS_DB,
+    create_access_token,
+    get_current_user,
+    verify_password,
+)
 from gateway.security import check_and_increment_adversarial_throttles
-from gateway.auth import create_access_token, get_current_user, verify_password, MOCK_USERS_DB, ACCESS_TOKEN_EXPIRE_MINUTES
-from ml.scoring import FraudScoringEngine
 from ml.explainability import FraudExplainabilityService
+from ml.scoring import FraudScoringEngine
+from schemas import TransactionSchema
 
 app = FastAPI(
     title="VigilGuard Enterprise Gateway",
     description="Real-Time Cognitive Fraud Defense & Event-Driven Telemetry API with JWT Security & Sub-35ms ML Inference",
-    version="2.5.0"
+    version="2.5.0",
 )
 
 app.add_middleware(
@@ -72,7 +81,8 @@ async def login_for_access_token(form_data: OAuth2PasswordRequestForm = Depends(
         )
     access_token_expires = timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
     access_token = create_access_token(
-        data={"sub": user["username"], "role": user["role"]}, expires_delta=access_token_expires
+        data={"sub": user["username"], "role": user["role"]},
+        expires_delta=access_token_expires,
     )
     return {"access_token": access_token, "token_type": "bearer"}
 
@@ -82,15 +92,15 @@ async def process_background_telemetry(transaction_data: dict):
         explanation = await asyncio.to_thread(explainability_service.explain_transaction, transaction_data)
         transaction_data["shap_explanation"] = explanation
         await producer.send("transactions.raw", json.dumps(transaction_data).encode("utf-8"))
-    except Exception as e:
-        print(f"[!] Background telemetry processing error: {e}")
+    except Exception as exc:
+        print(f"[!] Background telemetry processing error: {exc}")
 
 
 async def quarantine_adversarial_probe(probe_record: dict):
     try:
         await producer.send("transactions.quarantine", json.dumps(probe_record).encode("utf-8"))
-    except Exception as e:
-        print(f"[!] Quarantine routing error: {e}")
+    except Exception as exc:
+        print(f"[!] Quarantine routing error: {exc}")
 
 
 @app.post("/v1/transactions", status_code=status.HTTP_201_CREATED)
@@ -98,14 +108,17 @@ async def ingest_transaction(
     payload: TransactionSchema,
     request: Request,
     background_tasks: BackgroundTasks,
-    current_user: dict = Depends(get_current_user)
+    current_user: dict = Depends(get_current_user),
 ):
     start_time = time.perf_counter()
 
     client_ip = payload.ip_address or (request.client.host if request.client else "0.0.0.0")
     device_fp = payload.device_fingerprint
 
-    throttle_status = await check_and_increment_adversarial_throttles(ip_address=client_ip, device_fingerprint=device_fp)
+    throttle_status = await check_and_increment_adversarial_throttles(
+        ip_address=client_ip,
+        device_fingerprint=device_fp,
+    )
 
     if throttle_status["blocked"]:
         quarantine_event = {
@@ -124,14 +137,20 @@ async def ingest_transaction(
                 "reason": throttle_status["reason"],
                 "ip_velocity_1m": throttle_status["ip_velocity_1m"],
                 "device_velocity_1m": throttle_status["device_velocity_1m"],
-            }
+            },
         )
 
     try:
         current_timestamp = datetime.now(timezone.utc).timestamp()
-        velocity_count = await increment_user_velocity(user_id=payload.user_id, timestamp=current_timestamp, window_seconds=300)
+        velocity_count = await increment_user_velocity(
+            user_id=payload.user_id,
+            timestamp=current_timestamp,
+            window_seconds=300,
+        )
 
-        transaction_data = json.loads(payload.model_dump_json() if hasattr(payload, "model_dump_json") else payload.json())
+        transaction_data = json.loads(
+            payload.model_dump_json() if hasattr(payload, "model_dump_json") else payload.json()
+        )
         transaction_data["user_velocity_5m"] = velocity_count
         transaction_data["calculated_velocity_5m"] = velocity_count
         transaction_data["ip_velocity_1m"] = throttle_status["ip_velocity_1m"]
@@ -155,9 +174,14 @@ async def ingest_transaction(
             "ip_velocity_1m": throttle_status["ip_velocity_1m"],
             "device_velocity_1m": throttle_status["device_velocity_1m"],
             "latency_ms": round(latency_ms, 2),
-            "evaluation": score_result
+            "evaluation": score_result,
         }
     except HTTPException:
         raise
-    except Exception as e:
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Pipeline ingestion failed: {str(e)}")
+    except Exception as exc:
+        print(f"[!] /v1/transactions ingestion error: {exc}")
+        traceback.print_exc()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Pipeline ingestion failed: {str(exc)}",
+        )
