@@ -11,7 +11,11 @@ import json
 import time
 import traceback
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
+import psycopg2
+from psycopg2.extras import RealDictCursor
+from pydantic import BaseModel, Field
 from aiokafka import AIOKafkaProducer
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -46,9 +50,27 @@ app.add_middleware(
 
 KAFKA_BROKER = os.getenv("KAFKA_BROKER", "localhost:29092")
 producer = AIOKafkaProducer(bootstrap_servers=KAFKA_BROKER)
+OVERRIDE_LOG_PATH = Path("ml/data/analyst_overrides.jsonl")
 
 scoring_engine = None
 explainability_service = None
+
+
+class AnalystOverrideRequest(BaseModel):
+    transaction_id: str = Field(..., min_length=1)
+    new_decision: str = Field(..., pattern="^(APPROVE|REVIEW|BLOCK)$")
+    analyst_label: int = Field(..., ge=0, le=1)
+    reason: str = Field(default="Investigator manual override", max_length=300)
+
+
+def _get_pg_conn():
+    return psycopg2.connect(
+        host=os.getenv("POSTGRES_HOST", "localhost"),
+        port=os.getenv("POSTGRES_PORT", "5432"),
+        dbname=os.getenv("POSTGRES_DB", "vigilguard"),
+        user=os.getenv("POSTGRES_USER", "vigilguard"),
+        password=os.getenv("POSTGRES_PASSWORD", "vigilguard123"),
+    )
 
 
 @app.on_event("startup")
@@ -185,3 +207,202 @@ async def ingest_transaction(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Pipeline ingestion failed: {str(exc)}",
         )
+
+
+@app.get("/v1/analyst/overview", status_code=status.HTTP_200_OK)
+async def get_analyst_overview(current_user: dict = Depends(get_current_user)):
+    def _query():
+        conn = _get_pg_conn()
+        try:
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute(
+                    """
+                    SELECT
+                        COUNT(*) AS total_transactions,
+                        COUNT(*) FILTER (WHERE decision = 'BLOCK') AS blocked_count,
+                        COUNT(*) FILTER (WHERE decision = 'REVIEW') AS review_count,
+                        COUNT(*) FILTER (WHERE decision = 'APPROVE') AS approved_count,
+                        COALESCE(SUM(amount) FILTER (WHERE decision = 'BLOCK'), 0)::float AS prevented_fraud_volume
+                    FROM transactions;
+                    """
+                )
+                kpis = dict(cur.fetchone() or {})
+
+                cur.execute(
+                    """
+                    SELECT model_id, version, auc_roc, psi_score, is_active, trained_at
+                    FROM model_registry
+                    ORDER BY is_active DESC, trained_at DESC
+                    LIMIT 3;
+                    """
+                )
+                models = [dict(r) for r in cur.fetchall()]
+
+                cur.execute(
+                    """
+                    SELECT log_id, transaction_id, event_type, payload, created_at
+                    FROM audit_logs
+                    ORDER BY created_at DESC
+                    LIMIT 15;
+                    """
+                )
+                audits = [dict(r) for r in cur.fetchall()]
+
+                return {"kpis": kpis, "models": models, "audits": audits}
+        finally:
+            conn.close()
+
+    try:
+        data = await asyncio.to_thread(_query)
+        return {"status": "ok", "analyst": current_user["username"], **data}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to load analyst overview: {str(exc)}")
+
+
+@app.get("/v1/analyst/transactions", status_code=status.HTTP_200_OK)
+async def get_recent_transactions(
+    limit: int = 50,
+    decision: str | None = None,
+    current_user: dict = Depends(get_current_user),
+):
+    def _query():
+        conn = _get_pg_conn()
+        try:
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                if decision and decision in {"APPROVE", "REVIEW", "BLOCK"}:
+                    cur.execute(
+                        """
+                        SELECT transaction_id, user_id, amount::float AS amount, currency,
+                               merchant_id, merchant_category, ip_address, device_fingerprint,
+                               country, risk_score::float AS risk_score, decision, timestamp, created_at
+                        FROM transactions
+                        WHERE decision = %s
+                        ORDER BY created_at DESC
+                        LIMIT %s;
+                        """,
+                        (decision, limit),
+                    )
+                else:
+                    cur.execute(
+                        """
+                        SELECT transaction_id, user_id, amount::float AS amount, currency,
+                               merchant_id, merchant_category, ip_address, device_fingerprint,
+                               country, risk_score::float AS risk_score, decision, timestamp, created_at
+                        FROM transactions
+                        ORDER BY created_at DESC
+                        LIMIT %s;
+                        """,
+                        (limit,),
+                    )
+                return [dict(r) for r in cur.fetchall()]
+        finally:
+            conn.close()
+
+    try:
+        rows = await asyncio.to_thread(_query)
+        return {"status": "ok", "count": len(rows), "transactions": rows}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to query transactions: {str(exc)}")
+
+
+@app.post("/v1/analyst/override", status_code=status.HTTP_200_OK)
+async def submit_analyst_override(
+    body: AnalystOverrideRequest,
+    current_user: dict = Depends(get_current_user),
+):
+    def _persist_override():
+        conn = _get_pg_conn()
+        try:
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute(
+                    """
+                    SELECT transaction_id, user_id, amount::float AS amount, currency,
+                           merchant_id, merchant_category, ip_address, device_fingerprint,
+                           country, risk_score::float AS risk_score, decision
+                    FROM transactions
+                    WHERE transaction_id = %s;
+                    """,
+                    (body.transaction_id,),
+                )
+                tx = cur.fetchone()
+                if not tx:
+                    return None
+
+                previous_decision = tx["decision"]
+
+                cur.execute(
+                    """
+                    UPDATE transactions
+                    SET decision = %s
+                    WHERE transaction_id = %s;
+                    """,
+                    (body.new_decision, body.transaction_id),
+                )
+
+                audit_payload = {
+                    "previous_decision": previous_decision,
+                    "new_decision": body.new_decision,
+                    "analyst_label": body.analyst_label,
+                    "reason": body.reason,
+                    "override_by": current_user["username"],
+                    "amount": tx["amount"],
+                    "risk_score": tx["risk_score"],
+                }
+
+                cur.execute(
+                    """
+                    INSERT INTO audit_logs (transaction_id, event_type, payload)
+                    VALUES (%s, %s, %s::jsonb)
+                    RETURNING log_id, created_at;
+                    """,
+                    (body.transaction_id, "ANALYST_OVERRIDE", json.dumps(audit_payload)),
+                )
+                audit_row = dict(cur.fetchone())
+
+                conn.commit()
+
+                OVERRIDE_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+                feedback_record = {
+                    "transaction_id": body.transaction_id,
+                    "user_id": tx["user_id"],
+                    "amount": tx["amount"],
+                    "currency": tx["currency"],
+                    "merchant_id": tx["merchant_id"],
+                    "merchant_category": tx["merchant_category"],
+                    "ip_address": tx["ip_address"],
+                    "device_fingerprint": tx["device_fingerprint"],
+                    "country": tx["country"],
+                    "model_risk_score": tx["risk_score"],
+                    "previous_decision": previous_decision,
+                    "analyst_decision": body.new_decision,
+                    "label": body.analyst_label,
+                    "reason": body.reason,
+                    "reviewed_by": current_user["username"],
+                    "reviewed_at": datetime.now(timezone.utc).isoformat(),
+                }
+                with OVERRIDE_LOG_PATH.open("a", encoding="utf-8") as f:
+                    f.write(json.dumps(feedback_record) + "\n")
+
+                return {
+                    "transaction_id": body.transaction_id,
+                    "previous_decision": previous_decision,
+                    "new_decision": body.new_decision,
+                    "analyst_label": body.analyst_label,
+                    "log_id": str(audit_row["log_id"]),
+                    "feedback_file": str(OVERRIDE_LOG_PATH),
+                }
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    try:
+        result = await asyncio.to_thread(_persist_override)
+        if not result:
+            raise HTTPException(status_code=404, detail="Transaction not found")
+        return {"status": "ok", **result}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to record override: {str(exc)}")
