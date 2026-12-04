@@ -73,3 +73,26 @@ flowchart TB
 
     UC2 -.->|"Invalid Payload"| UC11["Route to transactions.quarantine"]
     UC6 -.->|"Feedback Loop"| UC12["Persist to PostgreSQL & JSONL"]
+
+## How to Use It (Simple Step-by-Step)
+
+* **1. Download the project and create your `.env` file**
+  * Download or clone `vigilguard-enterprise` and open the project folder.
+  * Copy `.env.example` to a new file named `.env` and fill in your local settings (like database details and secret keys).
+
+* **2. Start all backend services with Docker**
+  * Run `docker compose up -d --build` to start the API gateway, Redpanda event stream, Redis, PostgreSQL 15, and the consumer worker.
+  * Run `docker compose ps` to check that all containers are running cleanly.
+
+* **3. Run the tests to verify everything works**
+  * Run `python benchmarks/smoke_test_e2e.py` to test the full pipeline end-to-end.
+  * You can also run `python benchmarks/verify_jwt_auth.py`, `python benchmarks/verify_adversarial.py`, `python benchmarks/latency_test.py`, and `python benchmarks/scoring_load_test.py` to check security, speed, and load handling.
+
+* **4. Open and use the Analyst Dashboard UI**
+  * Open the `ui` folder, run `npm install`, and run `npm run dev`.
+  * Go to `http://localhost:5173` in your browser.
+  * Filter transactions (`ALL`, `BLOCK`, `REVIEW`, `APPROVE`), send test transactions/probes, check `SHAP` risk reasons, and override decisions (`APPROVE`, `REVIEW`, `BLOCK`) when needed.
+  * Any override you make is saved in PostgreSQL (`audit_logs`) and added to `ml/data/analyst_overrides.jsonl`.
+
+* **5. Stop the services when you finish**
+  * Run `docker compose down` to shut down the Docker containers cleanly.
