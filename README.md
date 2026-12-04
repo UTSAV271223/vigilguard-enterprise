@@ -19,11 +19,11 @@
 **VigilGuard Enterprise** is an event-driven fraud detection and risk operations platform that evaluates incoming transactions in real time, isolates malformed or anomalous payloads into a quarantine stream, computes cost-sensitive fraud risk scores with local `SHAP` feature attributions, tracks model/feature drift (`PSI` and `KS`), and gives fraud analysts a live operations console with auditable decision overrides and a feedback loop for model retraining.
 
 At a high level, the platform handles five core workflows:
-* **Authenticated & Rate-Limited Ingestion:** Enforces OAuth2/JWT bearer authentication, Redis sorted-set (`ZSET`) sliding-window rate limits (`HTTP 429` on bursts), and strict Pydantic v2 schema validation at the FastAPI gateway (`:8001`).
-* **Dead-Letter Quarantine Routing:** Routes invalid or quarantined events to `transactions.quarantine` and records security/audit entries in `audit_logs` instead of crashing the stream or corrupting clean ledgers.
-* **Stateful Event Streaming & Velocity Tracking:** Publishes valid events to `transactions.raw`, consumes them asynchronously via `aiokafka` with explicit manual offset commits (`enable_auto_commit=False`), and tracks atomic 5-minute entity velocity counters in Redis.
-* **Hybrid Rule + Cost-Sensitive ML + SHAP Scoring:** Combines deterministic rules with an XGBoost classifier tuned around an asymmetric cost matrix (**$5,000 False Negative** vs. **$150 False Positive**) and local `SHAP` risk explanations.
-* **Drift Monitoring & Analyst Override Loop:** Tracks distribution shift using quantile **PSI (`> 0.25`)** and two-sample **KS (`p < 0.01`)** checks alongside shadow model checks, while letting analysts inspect events and submit overrides (`APPROVE`, `REVIEW`, `BLOCK`) persisted to PostgreSQL and `ml/data/analyst_overrides.jsonl`.
+- **Authenticated & Rate-Limited Ingestion:** Enforces OAuth2/JWT bearer authentication, Redis sorted-set (`ZSET`) sliding-window rate limits (`HTTP 429` on bursts), and strict Pydantic v2 schema validation at the FastAPI gateway (`:8001`).
+- **Dead-Letter Quarantine Routing:** Routes invalid or quarantined events to `transactions.quarantine` and records security/audit entries in `audit_logs` instead of crashing the stream or corrupting clean ledgers.
+- **Stateful Event Streaming & Velocity Tracking:** Publishes valid events to `transactions.raw`, consumes them asynchronously via `aiokafka` with explicit manual offset commits (`enable_auto_commit=False`), and tracks atomic 5-minute entity velocity counters in Redis.
+- **Hybrid Rule + Cost-Sensitive ML + SHAP Scoring:** Combines deterministic rules with an XGBoost classifier tuned around an asymmetric cost matrix (**$5,000 False Negative** vs. **$150 False Positive**) and local `SHAP` risk explanations.
+- **Drift Monitoring & Analyst Override Loop:** Tracks distribution shift using quantile **PSI (`> 0.25`)** and two-sample **KS (`p < 0.01`)** checks alongside shadow model checks, while letting analysts inspect events and submit overrides (`APPROVE`, `REVIEW`, `BLOCK`) persisted to PostgreSQL and `ml/data/analyst_overrides.jsonl`.
 
 ---
 
@@ -73,26 +73,36 @@ flowchart TB
 
     UC2 -.->|"Invalid Payload"| UC11["Route to transactions.quarantine"]
     UC6 -.->|"Feedback Loop"| UC12["Persist to PostgreSQL & JSONL"]
+```
+How to Use It (Simple Step-by-Step)
+1. Download the project and create your .env file
 
-## How to Use It (Simple Step-by-Step)
+Download or clone vigilguard-enterprise and open the project folder.
 
-* **1. Download the project and create your `.env` file**
-  * Download or clone `vigilguard-enterprise` and open the project folder.
-  * Copy `.env.example` to a new file named `.env` and fill in your local settings (like database details and secret keys).
+Copy .env.example to a new file named .env and fill in your local settings (like database details and secret keys).
 
-* **2. Start all backend services with Docker**
-  * Run `docker compose up -d --build` to start the API gateway, Redpanda event stream, Redis, PostgreSQL 15, and the consumer worker.
-  * Run `docker compose ps` to check that all containers are running cleanly.
+2. Start all backend services with Docker
 
-* **3. Run the tests to verify everything works**
-  * Run `python benchmarks/smoke_test_e2e.py` to test the full pipeline end-to-end.
-  * You can also run `python benchmarks/verify_jwt_auth.py`, `python benchmarks/verify_adversarial.py`, `python benchmarks/latency_test.py`, and `python benchmarks/scoring_load_test.py` to check security, speed, and load handling.
+Run docker compose up -d --build to start the API gateway, Redpanda event stream, Redis, PostgreSQL 15, and the consumer worker.
 
-* **4. Open and use the Analyst Dashboard UI**
-  * Open the `ui` folder, run `npm install`, and run `npm run dev`.
-  * Go to `http://localhost:5173` in your browser.
-  * Filter transactions (`ALL`, `BLOCK`, `REVIEW`, `APPROVE`), send test transactions/probes, check `SHAP` risk reasons, and override decisions (`APPROVE`, `REVIEW`, `BLOCK`) when needed.
-  * Any override you make is saved in PostgreSQL (`audit_logs`) and added to `ml/data/analyst_overrides.jsonl`.
+Run docker compose ps to check that all containers are running cleanly.
 
-* **5. Stop the services when you finish**
-  * Run `docker compose down` to shut down the Docker containers cleanly.
+3. Run the tests to verify everything works
+
+Run python benchmarks/smoke_test_e2e.py to test the full pipeline end-to-end.
+
+You can also run python benchmarks/verify_jwt_auth.py, python benchmarks/verify_adversarial.py, python benchmarks/latency_test.py, and python benchmarks/scoring_load_test.py to check security, speed, and load handling.
+
+4. Open and use the Analyst Dashboard UI
+
+Open the ui folder, run npm install, and run npm run dev.
+
+Go to http://localhost:5173 in your browser.
+
+Filter transactions (ALL, BLOCK, REVIEW, APPROVE), send test transactions/probes, check SHAP risk reasons, and override decisions (APPROVE, REVIEW, BLOCK) when needed.
+
+Any override you make is saved in PostgreSQL (audit_logs) and added to ml/data/analyst_overrides.jsonl.
+
+5. Stop the services when you finish
+
+Run docker compose down to shut down the Docker containers cleanly.
