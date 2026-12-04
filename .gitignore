@@ -1,9 +1,16 @@
+$gi = @'
 __pycache__/
 *.py[cod]
-*.class
+*$py.class
 venv/
+.venv/
 .env
 ui/node_modules/
 ui/dist/
 ml/artifacts/
 ml/data/*.csv
+.DS_Store
+Thumbs.db
+'@
+$b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($gi))
+python -c "import base64; from pathlib import Path; Path('.gitignore').write_bytes(base64.b64decode('$b64')); print('Updated .gitignore')"
